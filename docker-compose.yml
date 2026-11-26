@@ -1,0 +1,184 @@
+# ============================================================
+#  Plataforma de dados — Lakehouse de partidas (baseado no v16)
+#
+#  Mudança principal:
+#    Hive Metastore → bitsondatadev/hive-metastore:latest
+#    Imagem pré-configurada com S3A e hadoop-aws corretos
+#    Backend: MariaDB (mais compatível com a imagem)
+#    Sem Dockerfile customizado, sem jars manuais
+# ============================================================
+
+networks:
+  lakehouse:
+    driver: bridge
+
+volumes:
+  minio_data:
+  mariadb_data:
+  superset_data:
+  postgres_airflow_data:
+  airflow_logs:
+
+services:
+
+  minio:
+    image: minio/minio:latest
+    networks: [lakehouse]
+    ports: ["9100:9000", "9101:9001"]
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin123
+    command: server /data --console-address ":9001"
+    volumes: [minio_data:/data]
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 10s
+      retries: 5
+
+  minio-init:
+    image: minio/mc:latest
+    networks: [lakehouse]
+    depends_on:
+      minio:
+        condition: service_healthy
+    entrypoint: >
+      /bin/sh -c "
+        mc alias set local http://minio:9000 minioadmin minioadmin123 &&
+        mc mb --ignore-existing local/bronze &&
+        mc mb --ignore-existing local/prata  &&
+        mc mb --ignore-existing local/ouro   &&
+        mc mb --ignore-existing local/warehouse &&
+        echo 'Buckets criados'
+      "
+    restart: on-failure
+
+  # ── MariaDB: backend do Hive Metastore ───────────────────
+  mariadb:
+    image: mariadb:10.5
+    networks: [lakehouse]
+    environment:
+      MYSQL_ROOT_PASSWORD: root123
+      MYSQL_DATABASE: metastore_db
+      MYSQL_USER: hive
+      MYSQL_PASSWORD: hive123
+    volumes:
+      - mariadb_data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-u", "hive", "-phive123"]
+      interval: 10s
+      retries: 10
+      start_period: 30s
+
+  # ── Hive Metastore com S3 pré-configurado ────────────────
+  hive-metastore:
+    image: bitsondatadev/hive-metastore:latest
+    networks: [lakehouse]
+    depends_on:
+      mariadb:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+    ports: ["9084:9083"]
+    environment:
+      METASTORE_DB_HOSTNAME: mariadb
+    volumes:
+      - ./hive/metastore-site.xml:/opt/apache-hive-metastore-3.0.0-bin/conf/metastore-site.xml:ro
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'echo > /dev/tcp/localhost/9083' 2>/dev/null"]
+      interval: 15s
+      timeout: 10s
+      retries: 20
+      start_period: 60s
+
+  trino:
+    image: trinodb/trino:380
+    networks: [lakehouse]
+    depends_on:
+      hive-metastore:
+        condition: service_healthy
+    restart: on-failure
+    ports: ["8081:8080"]
+    volumes:
+      - ./trino/etc/config.properties:/etc/trino/config.properties:ro
+      - ./trino/etc/jvm.config:/etc/trino/jvm.config:ro
+      - ./trino/etc/node.properties:/etc/trino/node.properties:ro
+      - ./trino/catalog/hive.properties:/etc/trino/catalog/hive.properties:ro
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8080/v1/info"]
+      interval: 15s
+      retries: 10
+      start_period: 30s
+
+  superset:
+    build:
+      context: ./superset
+      dockerfile: Dockerfile
+    image: superset-trino:europa-league
+    networks: [lakehouse]
+    depends_on:
+      trino:
+        condition: service_started
+    ports: ["8089:8088"]
+    environment:
+      SUPERSET_SECRET_KEY: "vendas-lakehouse-secret-2025"
+      SUPERSET_LOAD_EXAMPLES: "no"
+    volumes: [superset_data:/app/superset_home]
+    command: >
+      /bin/sh -c "
+        superset db upgrade &&
+        superset fab create-admin --username admin --firstname Admin --lastname User --email admin@lakehouse.com --password admin &&
+        superset init &&
+        superset run -h 0.0.0.0 -p 8088
+      "
+
+  postgres-airflow:
+    image: postgres:15-alpine
+    networks: [lakehouse]
+    environment:
+      POSTGRES_DB: airflow
+      POSTGRES_USER: airflow
+      POSTGRES_PASSWORD: airflow123
+    volumes: [postgres_airflow_data:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U airflow -d airflow"]
+      interval: 10s
+      retries: 5
+
+  airflow:
+    build:
+      context: ./airflow
+      dockerfile: Dockerfile
+    image: airflow-lakehouse:europa-league
+    networks: [lakehouse]
+    depends_on:
+      postgres-airflow:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    ports: ["8083:8080"]
+    environment:
+      AIRFLOW__CORE__EXECUTOR: LocalExecutor
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow123@postgres-airflow/airflow
+      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+      AIRFLOW__WEBSERVER__SECRET_KEY: "vendas-lakehouse-airflow-2025"
+      AIRFLOW__WEBSERVER__WTF_CSRF_ENABLED: "false"
+      POSTGRES_HOST:     host.docker.internal
+      POSTGRES_PORT:     "5433"
+      POSTGRES_DB:       europa_league
+      POSTGRES_USER:     europa_user
+      POSTGRES_PASSWORD: ${SOURCE_PG_PASSWORD:?Set SOURCE_PG_PASSWORD in the shell}
+      POSTGRES_SCHEMA:   public
+      MINIO_ENDPOINT:    http://minio:9000
+      MINIO_ACCESS_KEY:  minioadmin
+      MINIO_SECRET_KEY:  minioadmin123
+      HMS_HOST:          hive-metastore
+      HMS_PORT:          "9083"
+    volumes:
+      - ./dags:/opt/airflow/dags
+      - ./pipeline:/opt/airflow/pipeline
+      - airflow_logs:/opt/airflow/logs
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8080/health"]
+      interval: 30s
+      retries: 10
+      start_period: 60s
