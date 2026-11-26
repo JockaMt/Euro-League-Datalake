@@ -22,7 +22,7 @@ volumes:
 services:
 
   minio:
-    image: minio/minio:latest
+    image: pgsty/silo:latest
     networks: [lakehouse]
     ports: ["9100:9000", "9101:9001"]
     environment:
@@ -36,7 +36,7 @@ services:
       retries: 5
 
   minio-init:
-    image: minio/mc:latest
+    image: pgsty/mc:latest
     networks: [lakehouse]
     depends_on:
       minio:
@@ -156,6 +156,8 @@ services:
       minio:
         condition: service_healthy
     ports: ["8083:8080"]
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     environment:
       AIRFLOW__CORE__EXECUTOR: LocalExecutor
       AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow123@postgres-airflow/airflow
